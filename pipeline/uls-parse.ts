@@ -1,28 +1,68 @@
 /**
- * Pure FCC ULS amateur parsing + safety rules shared by build.mts (and unit-tested in __tests__/pipeline.test.ts).
+ * Pure FCC ULS amateur + GMRS parsing + safety rules shared by build.mts (and unit-tested in __tests__/pipeline.test.ts).
  *
  * Record layouts: FCC "Public Access Database Definitions" (ULS Data File Format), https://www.fcc.gov/wireless/data/public-access-files-database-downloads
  * (PDF: https://www.fcc.gov/sites/default/files/public_access_database_definitions_v2.pdf; 2026-03-19 revision only renamed AM pos 4
  * EBF Number → VEC Name, https://www.fcc.gov/wireless/data/public-access-updates). Positions are 1-based; f[] is 0-based.
- *   HD: 2 unique_system_identifier, 5 call_sign, 6 license_status, 8 grant_date, 9 expired_date
+ *   HD: 2 unique_system_identifier, 5 call_sign, 6 license_status, 7 radio_service_code (ZA for GMRS), 8 grant_date, 9 expired_date
  *   EN: 2 USI, 5 call_sign, 6 entity_type (L = licensee), 8 entity_name, 16 street (NEVER read), 17 city, 18 state, 19 zip_code
- *   AM: 2 USI, 5 call_sign, 6 operator_class (T G A E N P; blank for club/military/RACES stations)
+ *   AM: 2 USI, 5 call_sign, 6 operator_class (T G A E N P; blank for club/military/RACES stations). Absent in GMRS files.
  * Joins are on unique_system_identifier; an EN/AM row whose call_sign disagrees with its HD row is ignored and counted.
  */
 import { type Rec } from './lib';
+export type Service = 'amateur' | 'gmrs';
+export const GMRS_CALL = /^(KA[A-G][0-9]{4}|W[PQRS][A-Z]{2}[0-9]{3})$/;
 export const OPERATOR_CLASSES = { T: 'Technician', G: 'General', A: 'Advanced', E: 'Extra', N: 'Novice', P: 'Technician Plus' } as const;
 export type Raw = { call: string; status: string; grant: number; expire: number; name?: string; city?: string; state?: string; zip?: string; cls?: string; enType?: string };
 export const toDays = (s: string) => { if (!s) return 0; const [m, d, y] = s.split('/').map(Number); return Math.round(Date.UTC(y, m - 1, d) / 864e5); };
+export type AccumulatorIssues = {
+  enCallMismatch: number; amCallMismatch: number; badClass: number; enOrphan: number; amOrphan: number;
+  badService?: number; enMalformed?: number; badGmrsCall?: number;
+};
+export const isValidState = (s: string) => s === '' || /^[A-Z]{2}$/.test(s);
 export class UlsAccumulator {
-  readonly m = new Map<number, Raw>(); readonly issues = { enCallMismatch: 0, amCallMismatch: 0, badClass: 0, enOrphan: 0, amOrphan: 0 };
-  hd(f: string[]) { this.m.set(+f[1], { call: (f[4] ?? '').trim().toUpperCase(), status: f[5], grant: toDays(f[7]), expire: toDays(f[8]) }); }
+  readonly m = new Map<number, Raw>();
+  readonly issues: AccumulatorIssues;
+  constructor(readonly service: Service = 'amateur') {
+    this.issues = service === 'gmrs'
+      ? { enCallMismatch: 0, amCallMismatch: 0, badClass: 0, enOrphan: 0, amOrphan: 0, badService: 0, enMalformed: 0, badGmrsCall: 0 }
+      : { enCallMismatch: 0, amCallMismatch: 0, badClass: 0, enOrphan: 0, amOrphan: 0 };
+  }
+  hd(f: string[]) {
+    if (this.service === 'gmrs' && (f[6] ?? '').trim().toUpperCase() !== 'ZA') {
+      this.issues.badService = (this.issues.badService ?? 0) + 1; return;
+    }
+    const call = (f[4] ?? '').trim().toUpperCase();
+    const status = f[5];
+    if (this.service === 'gmrs' && status === 'A' && call && !GMRS_CALL.test(call)) {
+      this.issues.badGmrsCall = (this.issues.badGmrsCall ?? 0) + 1;
+    }
+    this.m.set(+f[1], { call, status, grant: toDays(f[7]), expire: toDays(f[8]) });
+  }
   en(f: string[]) {
     const r = this.m.get(+f[1]); if (!r) { this.issues.enOrphan++; return; }
     const c = (f[4] ?? '').trim().toUpperCase(); if (c && c !== r.call) { this.issues.enCallMismatch++; return; }
     if (r.name && r.enType === 'L' && f[5] !== 'L') return; // the licensee (L) row wins over contact/other entity rows
-    r.enType = f[5]; r.name = decodeEntities(f[7]).trim(); r.city = sanitizeCity(f[16]); r.state = (f[17] || '').toUpperCase(); r.zip = (f[18] || '').slice(0, 5); // f[15] street: never copied
+    r.enType = f[5];
+    if (this.service === 'gmrs') {
+      const state = (f[17] || '').trim().toUpperCase();
+      // Shifted/malformed EN rows (stray '|' inside fields → field count ≠ 29, or non-state text in pos 18):
+      // never trust city/state/ZIP; keep name only if it contains no ',' or '|'.
+      if (f.length !== 29 || !isValidState(state)) {
+        this.issues.enMalformed = (this.issues.enMalformed ?? 0) + 1;
+        const rawName = decodeEntities(f[7] ?? '').trim();
+        r.name = /[,|]/.test(rawName) ? '' : sanitizeName(rawName);
+        r.city = ''; r.state = ''; r.zip = '';
+        return;
+      }
+      r.name = sanitizeName(f[7] ?? '');
+      r.city = sanitizeCity(f[16]); r.state = state; r.zip = (f[18] || '').slice(0, 5); // f[15] street: never copied
+      return;
+    }
+    r.name = decodeEntities(f[7]).trim(); r.city = sanitizeCity(f[16]); r.state = (f[17] || '').toUpperCase(); r.zip = (f[18] || '').slice(0, 5); // f[15] street: never copied
   }
   am(f: string[]) {
+    if (this.service === 'gmrs') return;
     const r = this.m.get(+f[1]); if (!r) { this.issues.amOrphan++; return; }
     const c = (f[4] ?? '').trim().toUpperCase(); if (c && c !== r.call) { this.issues.amCallMismatch++; return; }
     const k = (f[5] ?? '').trim().toUpperCase(); if (k && !(k in OPERATOR_CLASSES)) { this.issues.badClass++; r.cls = ''; return; }
@@ -50,7 +90,7 @@ export function parseSuppress(text: string | undefined): (call: string) => boole
   return call => set.has(call);
 }
 
-/* ---------- city sanitising (QA: street addresses / suites / ZIPs had been typed into EN city) ---------- */
+/* ---------- city & name sanitising (QA: street addresses / suites / ZIPs / PO boxes typed into EN fields) ---------- */
 const ENTITIES: Record<string, string> = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: ' ' };
 export const decodeEntities = (s: string) => (s ?? '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
   if (e[0] === '#') { const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ''; }
@@ -71,11 +111,40 @@ export function sanitizeCity(raw: string): string {
 }
 /** Street-address shape in a free-text field ("123B Example Street", "12000 Example PL NW"). */
 const STREET = /\b\d+[A-Z]?\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9]+\s+){0,3}(st|street|ave|avenue|rd|road|dr|drive|ln|lane|blvd|boulevard|hwy|highway|way|pl|place|cir|circle|cv|cove|ter|terrace|pkwy|parkway)\b\.?/i;
-/** Hard guard: throws (failing the run) if any published row still carries an address-like value or a suppressed call. */
+const NAME_ADDR = /\b(p\.?\s?o\.?\s*box|pmb)\b/i;
+// Leading "PO Box <token>" / "P.O.B. <token>" / "POB <token>"; the box token must contain a digit, so a word after
+// "PO Box" (a real name) is never stripped. Breaker L-3.
+const PO_BOX_PREFIX = String.raw`(?:(?:p\.?\s*o\.?|post\s+office)\s*box|p\.?\s*o\.?\s*b\.?(?![a-z]))`;
+// Optional box designator before the number: "NO", "NO.", "NUM", "NUMBER", "SUITE", "#" (Breaker H-2).
+const BOX_DESIGNATOR = String.raw`(?:(?:no\.?|num(?:ber)?\.?|suite)\s*|#\s*)?`;
+const LEADING_PO_BOX = new RegExp(String.raw`^\s*` + PO_BOX_PREFIX + String.raw`\s*` + BOX_DESIGNATOR + String.raw`(?=[a-z0-9-]*\d)[a-z0-9-]+(?![a-z0-9-])(?:\s*[,;:\-/]\s*|\s+|$)`, 'i');
+/** "PO Box"/"POB" followed by a token with no digit (a word, not a box number). */
+/** "PO Box"/"POB" followed by a plain word (not a designator such as NO/NUMBER/NUM/SUITE) with no digit anywhere after it.
+ *  Only this shape is exempt from the PO-box address check ("PO Box SMITH"); anything with a designator or a digit is an address. */
+const PO_BOX_WORD_ONLY = new RegExp(String.raw`\b` + PO_BOX_PREFIX + String.raw`\s+(?!(?:no\.?|num(?:ber)?\.?|suite)(?![a-z]))(?![a-z0-9-]*\d)[a-z]+\b(?!.*\d)`, 'gi');
+/** POB / P.O.B. followed by a designator or a box number (Breaker H-2). NAME_ADDR only knows "PO BOX"/"PMB". */
+const POB_ADDR = /\bp\.?\s*o\.?\s*b\.?(?![a-z])\s*(?:(?:(?:no\.?|num(?:ber)?\.?|suite)\s*|#\s*)?(?=[a-z0-9-]*\d)[a-z0-9-]+|(?:no\.?|num(?:ber)?\.?|suite)(?![a-z])|#)/i;
+/** Strip a leading PO box from entity_name; if it still looks like an address afterwards, blank it rather than failing the build. */
+export function sanitizeName(raw: string): string {
+  const s = decodeEntities(raw ?? '').replace(/\s+/g, ' ').trim().replace(LEADING_PO_BOX, '').trim();
+  if (!s) return '';
+  // A PO-box phrase whose box token has no digit ("PO Box SMITH") is not an address, so it is kept as-is (Breaker L-3).
+  const rest = s.replace(PO_BOX_WORD_ONLY, ' ');
+  if (STREET.test(s) || NAME_ADDR.test(rest) || POB_ADDR.test(s)) return '';
+  return s;
+}
+/** Hard guard: throws (failing the run) if any published row still carries an address-like value, bad state/ZIP, or suppressed call. */
 export function assertClean(rows: Rec[], suppressed: (c: string) => boolean): void {
   let bad = 0; const sample: string[] = [];
   for (const r of rows) {
-    const why = addressLike(r.city) ? 'city' : STREET.test(r.city) ? 'city-street' : STREET.test(r.name) || /\b(p\.?\s?o\.?\s*box|pmb)\b/i.test(r.name) ? 'name' : /&(#\d+|#x[0-9a-f]+|[a-z]+);/i.test(r.name + r.city) ? 'entity' : !/^(\d{5})?$/.test(r.zip) ? 'zip' : suppressed(r.call) ? 'suppressed' : null;
+    const why = addressLike(r.city) ? 'city'
+      : STREET.test(r.city) ? 'city-street'
+      : STREET.test(r.name) || NAME_ADDR.test(r.name.replace(PO_BOX_WORD_ONLY, ' ')) || POB_ADDR.test(r.name) ? 'name'
+      : /&(#\d+|#x[0-9a-f]+|[a-z]+);/i.test(r.name + r.city) ? 'entity'
+      : !isValidState(r.state) ? 'state'
+      : !/^(\d{5})?$/.test(r.zip) ? 'zip'
+      : suppressed(r.call) ? 'suppressed'
+      : null;
     if (why) { bad++; if (sample.length < 5) sample.push(`${why}:${r.call}`); }
   }
   if (bad) throw new Error(`PRIVACY GUARD: ${bad} record(s) failed (${sample.join(', ')}); nothing written`);

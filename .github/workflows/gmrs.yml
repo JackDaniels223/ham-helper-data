@@ -1,0 +1,111 @@
+# Builds the Ham Helper GMRS callsign data from FCC ULS public files and publishes it to the rolling release "gmrs".
+# Separate release from "current" (amateur) so v1.0 amateur clients and assets are completely untouched.
+# Schedule: daily, every retained FCC GMRS daily newer than the last one applied (in order); Sundays a full rebuild from the weekly l_gmrs.zip + a reconcile delta.
+# Safety: every source file's HTTP Last-Modified must be newer than the last one processed (sources.json),
+# otherwise the build exits 75 and nothing is published; the daily merge never applies an older license over a newer one;
+# a full build whose active count moves > 2% is refused. The manifest is Ed25519-signed (secret MANIFEST_SIGNING_KEY,
+# used only in the signing step). Removal requests: secret SUPPRESS_LIST (newline-separated callsigns, build step only; never
+# committed or published). Version stamps = the FCC file's Last-Modified (UTC YYYYMMDDHHMM). A privacy guard fails the
+# build if any address-like value, invalid state or invalid ZIP survives sanitising. Actions are pinned by commit SHA.
+# PRIVATE state: out-gmrs/private/{state.hhc.gz,purge.json} is NEVER published. Between runs it lives only in the
+# Actions cache under key prefix gmrs-private-, AES-256-GCM sealed (data/pipeline/private-box.mjs, secret PRIVATE_STATE_KEY).
+name: gmrs-data
+on:
+  schedule:
+    - cron: '30 20 * * *'   # daily 20:30 UTC, after the weekly l_gmrs.zip posts (~18:00 UTC Sunday) so the Sunday full rebuild sees the new file;
+                            # staggered from the amateur workflow (15:30 UTC). FCC GMRS dailies post ~08:00-13:15 UTC.
+  workflow_dispatch:
+    inputs:
+      mode: { description: 'auto | full | daily | reissue (one-time forced full download for every client; skipped if already reissued unless force)', default: 'auto', type: choice, options: [auto, full, daily, reissue] }
+      force: { description: 'Re-process a source file with the SAME Last-Modified (never an older one)', default: false, type: boolean }
+permissions:
+  contents: write
+concurrency: { group: gmrs-data, cancel-in-progress: false }
+jobs:
+  build:
+    runs-on: ubuntu-24.04    # pinned (ubuntu-latest moves to 26.04 from 2026-10-19)
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: data }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: '22' }
+      - name: Restore sealed private state from the Actions cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: { path: box-gmrs, key: 'gmrs-private-${{ github.run_id }}-${{ github.run_attempt }}', restore-keys: 'gmrs-private-' }
+      - name: Open private state; restore public files from the rolling gmrs release
+        env: { GH_TOKEN: '${{ github.token }}', PRIVATE_STATE_KEY: '${{ secrets.PRIVATE_STATE_KEY }}' }
+        run: |
+          set -euo pipefail
+          mkdir -p out-gmrs/private
+          if ! node data/pipeline/private-box.mjs open box-gmrs out-gmrs/private; then echo "::warning::private state could not be opened; full rebuild"; rm -rf out-gmrs/private; mkdir -p out-gmrs/private; fi
+          cd out-gmrs
+          gh release download gmrs --repo "$GITHUB_REPOSITORY" --pattern 'chain.json' --pattern 'sources.json' --pattern 'full-*.hhc.gz' --pattern 'delta-*.hhc.gz' || echo "first run"
+      - name: Build GMRS data (fails closed on stale sources)
+        env: { MODE: '${{ inputs.mode }}', FORCE: '${{ inputs.force }}', SUPPRESS_LIST: '${{ secrets.SUPPRESS_LIST }}' }
+        run: |
+          set -uo pipefail
+          P="node --no-warnings --experimental-transform-types --import ./data/pipeline/ts-resolve.mjs data/pipeline/build.mts --service gmrs"
+          F=""; [ "${FORCE:-false}" = "true" ] && F="--force"
+          lm() { curl -fsSIL --retry 3 "$1" | tr -d '\r' | awk 'tolower($1)=="last-modified:"{sub(/^[^:]*: */,""); v=$0} END{print v}'; }
+          M="${MODE:-auto}"; if [ "$M" = "auto" ]; then if [ "$(date -u +%u)" = "7" ] || [ ! -f out-gmrs/private/state.hhc.gz ]; then M=full; else M=daily; fi; fi
+          [ ! -f out-gmrs/private/state.hhc.gz ] && { M=full; F="--force"; echo "no private state: forced full rebuild"; }
+          rm -f out-gmrs/new-files.txt
+          for d in mon tue wed thu fri sat sun; do U=https://data.fcc.gov/download/pub/uls/daily/l_gm_$d.zip; L=$(lm $U); [ -n "$L" ] && printf '%s\t%s\t%s\n' "$(date -u -d "$L" +%s)" "$d" "$L"; done | sort -n > dailies-gmrs.tsv
+          W=$(node -e "const s=(()=>{try{return require('./out-gmrs/sources.json')}catch{return {}}})();const t=[s.full,s.daily].filter(Boolean).map(Date.parse);console.log(t.length?Math.floor(Math.max(...t)/1000):0)")
+          OLDEST=$(head -1 dailies-gmrs.tsv | cut -f1)
+          if [ "$M" = "daily" ] && [ -n "$OLDEST" ] && [ "$W" -gt 0 ] && [ "$OLDEST" -gt $((W + 26*3600)) ]; then
+            echo "::warning::gap of more than 7 days since the last applied FCC GMRS file ($(date -u -d @$W +%FT%TZ)); forcing a full rebuild"; M=full; F="--force"
+          fi
+          published=0
+          if [ "$M" = "reissue" ]; then
+            [ -f out-gmrs/private/state.hhc.gz ] || { echo "::error::reissue needs the private state"; exit 1; }
+            $P reissue out-gmrs $F && rc=0 || rc=$?
+            if [ $rc -eq 0 ]; then published=1; elif [ $rc -eq 75 ]; then echo "::notice::reissue skipped: already reissued, no new data (set force to override)"; else exit $rc; fi; M=daily
+          fi
+          if [ "$M" = "full" ]; then
+            U=https://data.fcc.gov/download/pub/uls/complete/l_gmrs.zip; LM=$(lm $U); echo "source $U Last-Modified: $LM"
+            curl -fsSL --retry 3 -o src-gmrs.zip $U && unzip -q -o src-gmrs.zip -d uls-gmrs || exit 1
+            $P full uls-gmrs out-gmrs --last-modified "$LM" $F && rc=0 || rc=$?
+            if [ $rc -eq 0 ]; then published=1; elif [ $rc -ne 75 ]; then exit $rc; fi
+          fi
+          [ -f out-gmrs/private/state.hhc.gz ] || { echo "no state and no full build"; exit 1; }
+          while IFS=$'\t' read -r ts d L; do
+            rm -rf daily-gmrs && curl -fsSL --retry 3 -o d-gmrs.zip https://data.fcc.gov/download/pub/uls/daily/l_gm_$d.zip && unzip -q -o d-gmrs.zip -d daily-gmrs || exit 1
+            echo "daily l_gm_$d Last-Modified: $L"
+            $P daily out-gmrs/private/state.hhc.gz daily-gmrs out-gmrs --last-modified "$L" && rc=0 || rc=$?
+            if [ $rc -eq 0 ]; then published=1; elif [ $rc -ne 75 ]; then exit $rc; fi
+          done < dailies-gmrs.tsv
+          if [ $published -eq 0 ]; then echo "::notice::no newer source, nothing published"; echo "SKIP=1" >> "$GITHUB_ENV"; fi
+          exit 0
+      - name: Seal private state
+        if: hashFiles('out-gmrs/private/state.hhc.gz') != ''
+        env: { PRIVATE_STATE_KEY: '${{ secrets.PRIVATE_STATE_KEY }}' }
+        run: node data/pipeline/private-box.mjs seal out-gmrs/private box-gmrs
+      - name: Save sealed private state to the Actions cache
+        if: hashFiles('box-gmrs/state.box') != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: { path: box-gmrs, key: 'gmrs-private-${{ github.run_id }}-${{ github.run_attempt }}' }
+      - name: Sign manifest
+        if: env.SKIP != '1'
+        env: { MANIFEST_SIGNING_KEY: '${{ secrets.MANIFEST_SIGNING_KEY }}' }
+        run: node --no-warnings --experimental-transform-types --import ./data/pipeline/ts-resolve.mjs data/pipeline/build.mts --service gmrs manifest out-gmrs
+      - name: Publish to rolling release gmrs (immutable dated files; manifest uploaded last)
+        if: env.SKIP != '1'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          set -euo pipefail
+          gh release view gmrs --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create gmrs --repo "$GITHUB_REPOSITORY" --title "GMRS callsign data (rolling)" --notes "FCC ULS public GMRS data, active licenses only. See README."
+          touch out-gmrs/new-files.txt; existing=$(gh release view gmrs --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          if grep -qxFf <(printf '%s\n' "$existing") out-gmrs/new-files.txt; then echo "::error::refusing to overwrite an existing release file"; grep -xFf <(printf '%s\n' "$existing") out-gmrs/new-files.txt; exit 1; fi
+          if [ -s out-gmrs/new-files.txt ]; then (cd out-gmrs && xargs -a new-files.txt gh release upload gmrs --repo "$GITHUB_REPOSITORY"); fi
+          gh release upload gmrs out-gmrs/chain.json out-gmrs/sources.json --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload gmrs out-gmrs/manifest.json --clobber --repo "$GITHUB_REPOSITORY"
+          node -e "const e=require('./out-gmrs/manifest.json');const m=JSON.parse(e.payload);console.log(['manifest.json','chain.json','sources.json',m.full.url,...m.deltas.map(d=>d.url)].join('\n'))" > keep-gmrs.txt
+          gh release view gmrs --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | { grep -vxFf keep-gmrs.txt || true; } | xargs -r -I{} gh release delete-asset gmrs {} -y --repo "$GITHUB_REPOSITORY"
+      - name: Keep-alive commit (scheduled workflows auto-disable after 60 days without repo activity)
+        if: env.SKIP != '1'
+        run: |
+          cd data && mkdir -p gmrs && cp ../out-gmrs/manifest.json gmrs/last-manifest.json && cp ../out-gmrs/sources.json gmrs/last-sources.json
+          git config user.name "uls-bot"; git config user.email "uls-bot@users.noreply.github.com"
+          git add gmrs/last-manifest.json gmrs/last-sources.json && git commit -m "gmrs data $(date -u +%F)" && git pull --rebase && git push || echo "no change"

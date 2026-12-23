@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Ham Helper callsign data pipeline (Node 22, --experimental-transform-types). Nothing here uploads anything.
 //   P="node --no-warnings --experimental-transform-types --import ./data-pipeline/ts-resolve.mjs data-pipeline/build.mts"
-//   $P full  <uls-dir: extracted l_amat.zip> <out-dir> --last-modified "<HTTP Last-Modified>" [--force]
-//   $P daily <out-dir>/private/state.hhc.gz <uls-dir: extracted l_am_<day>.zip> <out-dir> --last-modified "<…>" [--force]
+//   $P full  <uls-dir: extracted l_amat.zip|l_gmrs.zip> <out-dir> --last-modified "<HTTP Last-Modified>" [--service amateur|gmrs] [--force]
+//   $P daily <out-dir>/private/state.hhc.gz <uls-dir: extracted l_am_<day>.zip|l_gm_<day>.zip> <out-dir> --last-modified "<…>" [--service amateur|gmrs] [--force]
 // Version stamp = the source file's Last-Modified (UTC YYYYMMDDHHMM), i.e. the FCC data date, not the build date.
 // Removal requests come from env SUPPRESS_LIST (newline-separated callsigns, an Actions secret); nothing is committed.
 //   $P manifest <out-dir> [--key-file <pem>]   signs with Ed25519: env MANIFEST_SIGNING_KEY (PEM) or --key-file
@@ -16,12 +16,14 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 import { join } from 'node:path';
 import { encode, decode, gridForZip, type Rec } from './lib';
-import { UlsAccumulator, activeRecs, assertClean, checkCount, checkFresh, classDistribution, mergeDaily, parseSuppress, sameRec, stampOf, type Sources } from './uls-parse';
+import { UlsAccumulator, activeRecs, assertClean, checkCount, checkFresh, classDistribution, mergeDaily, parseSuppress, sameRec, stampOf, type Service, type Sources } from './uls-parse';
 
 const here = new URL('.', import.meta.url).pathname;
 const argv = process.argv.slice(2); const flag = (n: string) => { const i = argv.indexOf(n); if (i < 0) return undefined; const v = argv[i + 1]; argv.splice(i, 2); return v; };
 const force = argv.includes('--force'); if (force) argv.splice(argv.indexOf('--force'), 1);
-const lastModified = flag('--last-modified'); const keyFile = flag('--key-file');
+const lastModified = flag('--last-modified'); const keyFile = flag('--key-file'); const serviceFlag = flag('--service') ?? 'amateur';
+if (serviceFlag !== 'amateur' && serviceFlag !== 'gmrs') { console.error(`ABORT: invalid --service "${serviceFlag}" (expected amateur or gmrs)`); process.exit(2); }
+const service: Service = serviceFlag;
 const [mode, ...a] = argv;
 const suppressed = parseSuppress(process.env.SUPPRESS_LIST); void here;
 async function each(dir: string, file: string, fn: (f: string[]) => void) {
@@ -29,9 +31,11 @@ async function each(dir: string, file: string, fn: (f: string[]) => void) {
   const rl = createInterface({ input: createReadStream(p, { encoding: 'latin1' }), crlfDelay: Infinity });
   for await (const line of rl) if (line) fn(line.split('|'));
 }
-async function readUls(dir: string) {
-  const acc = new UlsAccumulator();
-  await each(dir, 'HD.dat', f => acc.hd(f)); await each(dir, 'EN.dat', f => acc.en(f)); await each(dir, 'AM.dat', f => acc.am(f));
+async function readUls(dir: string, svc: Service = 'amateur') {
+  const acc = new UlsAccumulator(svc);
+  await each(dir, 'HD.dat', f => acc.hd(f));
+  await each(dir, 'EN.dat', f => acc.en(f));
+  if (svc === 'amateur') await each(dir, 'AM.dat', f => acc.am(f));
   return acc;
 }
 // Published file names are immutable (QA 8cea6f2 M: delta-202610161200 was reused with different content, so clients that had
@@ -82,7 +86,10 @@ const KEEP_DAYS = 35; // rolling delta window kept in the manifest
 
 if (mode === 'full') {
   const [dir, out] = a; const commit = freshOrExit(out, 'full'); const date = stampOf(lastModified!);
-  const acc = await readUls(dir); const rows = activeRecs(acc.m, suppressed, dayOf(date)); assertClean(rows, suppressed);
+  const acc = await readUls(dir, service);
+  if (service === 'gmrs' && acc.m.size === 0 && (acc.issues.badService ?? 0) > 0) fail(1, `ABORT: no ZA (GMRS) records found (${acc.issues.badService} non-ZA HD rows skipped)`);
+  if (service === 'gmrs' && (acc.issues.badGmrsCall ?? 0) > 0) console.error(`WARN: ${acc.issues.badGmrsCall} active GMRS callsign(s) did not match GMRS_CALL pattern`);
+  const rows = activeRecs(acc.m, suppressed, dayOf(date)); assertClean(rows, suppressed);
   const statePath = statePathOf(out); const prev = existsSync(statePath) ? readState(statePath) : null;
   const cc = checkCount(prev?.rows.length ?? null, rows.length); if (!cc.ok && !force) fail(1, `ABORT: ${cc.reason}`);
   const text = encode({ kind: 'full', built: date, rows, deletes: [] });
@@ -93,17 +100,21 @@ if (mode === 'full') {
   const purge = readJson<{ pending?: boolean }>(purgeFile(out), {}).pending === true || !!prev?.rows.some(r => suppressed(r.call));
   if (prev && prev.built < date && !purge) { const d = diff(prev.rows, rows); write(out, deltaName(prev.built, date), encode({ kind: 'delta', built: date, rows: d.up, deletes: d.del })); logDelta(out, deltaName(prev.built, date), prev.built, date); reconcile = { from: prev.built, upserts: d.up.length, deletes: d.del.length }; }
   const bytes = write(out, fullName(out, date, text), text); writeState(out, text); setPurge(out, false); commit();
-  console.log(JSON.stringify({ mode, date, licenses: acc.m.size, active: rows.length, rawBytes: Buffer.byteLength(text), gzBytes: bytes, reconcile, classes: classDistribution(rows), issues: acc.issues }));
+  console.log(JSON.stringify({ mode, ...(service === 'gmrs' ? { service } : {}), date, licenses: acc.m.size, active: rows.length, rawBytes: Buffer.byteLength(text), gzBytes: bytes, reconcile, classes: classDistribution(rows), issues: acc.issues }));
 } else if (mode === 'daily') {
   const [prevPath, dir, out] = a; const commit = freshOrExit(out, 'daily'); const date = stampOf(lastModified!);
   const prev = readState(prevPath); if (prev.built >= date) fail(75, `SKIP: state already at ${prev.built}`); // same ordering as checkFresh
-  const cur = new Map(prev.rows.map(r => [r.call, r])); const acc = await readUls(dir);
+  const cur = new Map(prev.rows.map(r => [r.call, r])); const acc = await readUls(dir, service);
+  // Wrong-service guard (Breaker M-2): an amateur daily (HD rows present, none ZA) must not publish an empty GMRS delta.
+  // A legitimate counts-only GMRS daily (e.g. Monday) has no HD rows, so badService is 0 and it stays a no-op.
+  if (service === 'gmrs' && acc.m.size === 0 && (acc.issues.badService ?? 0) > 0) fail(1, `ABORT: no ZA (GMRS) records found in daily (${acc.issues.badService} non-ZA HD rows skipped)`);
+  if (service === 'gmrs' && (acc.issues.badGmrsCall ?? 0) > 0) console.error(`WARN: ${acc.issues.badGmrsCall} active GMRS callsign(s) did not match GMRS_CALL pattern`);
   const { up, del, skippedOlder, purged } = mergeDaily(cur, acc.m, suppressed, dayOf(date)); assertClean(up, suppressed); assertClean([...cur.values()], suppressed);
   if (del.size > prev.rows.length * 0.02) fail(1, `ABORT: ${del.size} deletes is more than 2% of ${prev.rows.length}`);
   const text = encode({ kind: 'delta', built: date, rows: up, deletes: [...del] });
   const bytes = write(out, deltaName(prev.built, date), text); logDelta(out, deltaName(prev.built, date), prev.built, date);
   writeState(out, encode({ kind: 'full', built: date, rows: [...cur.values()], deletes: [] })); if (purged) setPurge(out, true); commit();
-  console.log(JSON.stringify({ mode, date, from: prev.built, upserts: up.length, deletes: del.size, skippedOlder, gzBytes: bytes, issues: acc.issues }));
+  console.log(JSON.stringify({ mode, ...(service === 'gmrs' ? { service } : {}), date, from: prev.built, upserts: up.length, deletes: del.size, skippedOlder, gzBytes: bytes, issues: acc.issues }));
 } else if (mode === 'reissue') {
   // One-time forced full download (QA 3ff612b M): delta-202610161200 was once published with a different base, so phones that
   // installed it sit at 202610161200 missing Mon–Wed and see themselves as current. Reissue the current state (no new FCC data)
@@ -143,7 +154,7 @@ if (mode === 'full') {
   writeFileSync(join(out, 'manifest.json'), JSON.stringify({ signed: 'ed25519', kid: 'hh1', payload, sig }));
   console.log(JSON.stringify({ full, deltas: deltas.length, signed: true }));
 } else if (mode === 'stategrid') {
-  const acc = await readUls(a[0]); const counts = new Map<string, Map<string, number>>();
+  const acc = await readUls(a[0], service); const counts = new Map<string, Map<string, number>>();
   for (const r of acc.m.values()) { if (r.status !== 'A' || !/^[A-Z]{2}$/.test(r.state ?? '') || ['AA', 'AE', 'AP'].includes(r.state!)) continue; const g = gridForZip(r.zip ?? ''); if (!g) continue;
     const s = counts.get(r.state!) ?? new Map(); s.set(g, (s.get(g) ?? 0) + 1); counts.set(r.state!, s); }
   const best: Record<string, string> = {}; for (const [st, s] of [...counts].sort()) best[st] = [...s].sort((x, y) => y[1] - x[1])[0][0];

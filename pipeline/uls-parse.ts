@@ -19,6 +19,8 @@ export type AccumulatorIssues = {
   enCallMismatch: number; amCallMismatch: number; badClass: number; enOrphan: number; amOrphan: number;
   badService?: number; enMalformed?: number; badGmrsCall?: number;
 };
+/** Field count of a normal FCC ULS EN.dat row (verified on l_gmrs.zip and l_amat.zip: every well-formed row has 30). */
+export const EN_FIELDS = 30;
 export const isValidState = (s: string) => s === '' || /^[A-Z]{2}$/.test(s);
 export class UlsAccumulator {
   readonly m = new Map<number, Raw>();
@@ -46,9 +48,10 @@ export class UlsAccumulator {
     r.enType = f[5];
     if (this.service === 'gmrs') {
       const state = (f[17] || '').trim().toUpperCase();
-      // Shifted/malformed EN rows (stray '|' inside fields → field count ≠ 29, or non-state text in pos 18):
+      // Shifted/malformed EN rows (stray '|' inside fields → field count ≠ 30, or non-state text in pos 18):
+      // real FCC EN.dat rows (GMRS and amateur) have 30 pipe-separated fields; the spec's "29" counted separators.
       // never trust city/state/ZIP; keep name only if it contains no ',' or '|'.
-      if (f.length !== 29 || !isValidState(state)) {
+      if (f.length !== EN_FIELDS || !isValidState(state)) {
         this.issues.enMalformed = (this.issues.enMalformed ?? 0) + 1;
         const rawName = decodeEntities(f[7] ?? '').trim();
         r.name = /[,|]/.test(rawName) ? '' : sanitizeName(rawName);
